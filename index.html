@@ -96,6 +96,9 @@ button { cursor: pointer; }
 .link-btn { font: inherit; color: inherit; background: none; border: 0; padding: 0; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
 .km-clash { display: flex; gap: 6px; align-items: flex-start; color: var(--soon); }
 .odo-card .km-clash { color: #f0b54a; }
+.app-version { margin: 8px 0 0; text-align: center; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.update-bar { position: fixed; z-index: 16; left: max(12px, env(safe-area-inset-left, 0px)); right: max(12px, env(safe-area-inset-right, 0px)); bottom: calc(76px + env(safe-area-inset-bottom, 0px)); max-width: 616px; margin: 0 auto; display: flex; gap: 10px; align-items: flex-start; text-align: left; padding: 12px 14px; border: 0; border-radius: 8px; background: var(--accent); color: var(--accent-fg); font-size: 14px; box-shadow: 0 8px 24px rgba(0,0,0,.25); }
+.update-bar .ic { width: 18px; height: 18px; flex: none; margin-top: 1px; }
 .km-clash .ic { width: 15px; height: 15px; stroke-width: 2.2; margin-top: 2px; flex: none; }
 .actions { display: flex; gap: 10px; flex-wrap: wrap; }
 .btn { border: 1px solid var(--line); background: var(--surface-2); padding: 10px 16px; border-radius: 4px; font-weight: 600; font-size: 15px; }
@@ -611,6 +614,7 @@ details.more > * + * { margin-top: 10px; }
   </div>
 
   <main id="view"></main>
+  <p class="app-version" id="appVersion"></p>
 </div>
 
 <div id="sheetRoot"></div>
@@ -618,6 +622,10 @@ details.more > * + * { margin-top: 10px; }
 
 <script>
 (function () {
+  // The app's version. Bump it with every change and put the same number in version.json:
+  // the app compares the two to tell you when a newer version has been published.
+  const APP_VERSION = '1.6';
+  const APP_DATE = '2026-12-06';
   const DAY = 86400000;
   const state = { db: null, items: [], logs: [], odos: [], watch: [], stock: [], sample: null, sampleImages: null, renewals: [], meta: [], tyres: [], jobs: [], jobruns: [], valuations: [], downloads: null, assets: null, planKm: 5000, runKm: 30000, planOpen: false, loaded: { items: false, logs: false, odos: false, watch: false, stock: false, renewals: false, meta: false, tyres: false, jobs: false, jobruns: false, valuations: false }, tab: 'schedule', insView: (() => { try { return localStorage.getItem('prado-insview') || 'overview'; } catch (e) { return 'overview'; } })(), unavailable: false };
   try { const t = sessionStorage.getItem('prado-tab'); if (['schedule', 'history', 'spending', 'stock', 'watch'].includes(t)) state.tab = t; } catch (e) {}
@@ -2892,6 +2900,34 @@ Dates on Australian documents are day/month/year.`;
     applyTheme();
   };
   applyTheme();
+
+  /* ---------- Version and updates ---------- */
+
+  $('#appVersion').textContent = `Version ${APP_VERSION} · ${fmtDate(parseDate(APP_DATE))}`;
+  // True when version a is newer than b, comparing 1.10 > 1.9 the way people expect.
+  const newerThan = (a, b) => {
+    const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number);
+    for (let i = 0; i < Math.max(x.length, y.length); i++) { const d = (x[i] || 0) - (y[i] || 0); if (d) return d > 0; }
+    return false;
+  };
+  // Browsers can keep running an old copy for a while after an upload. version.json is always
+  // fetched fresh, so if it names a newer version, offer a reload that skips the old copy.
+  async function checkForUpdate() {
+    if (location.protocol === 'file:' || $('#updateBar')) return;
+    try {
+      const r = await fetch('version.json?t=' + Date.now(), { cache: 'no-store' });
+      if (!r.ok) return;
+      const v = await r.json();
+      if (!v || !v.version || !newerThan(v.version, APP_VERSION)) return;
+      const bar = document.createElement('button');
+      bar.id = 'updateBar'; bar.type = 'button'; bar.className = 'update-bar';
+      bar.innerHTML = `${icon('alert')}<span>Version ${esc(v.version)} is available${v.notes ? ': ' + esc(v.notes) : ''}. <b>Tap to update.</b></span>`;
+      bar.onclick = () => { const u = new URL(location.href); u.searchParams.set('v', v.version); location.replace(u.toString()); };
+      document.body.appendChild(bar);
+    } catch (e) { /* offline or no version.json yet: nothing to show */ }
+  }
+  checkForUpdate();
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkForUpdate(); });
 
   /* ---------- Data ---------- */
 
