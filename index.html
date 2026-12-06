@@ -93,6 +93,10 @@ button { cursor: pointer; }
 .odo .unit { width: auto; padding: 2px 4px; font-size: 13px; font-weight: 500; background: none; color: var(--odo-fg); opacity: .7; align-self: flex-end; }
 .odo-meta { font-size: 13px; color: var(--muted); display: grid; gap: 2px; min-width: 0; }
 .odo-meta strong { color: var(--fg); font-weight: 600; }
+.link-btn { font: inherit; color: inherit; background: none; border: 0; padding: 0; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+.km-clash { display: flex; gap: 6px; align-items: flex-start; color: var(--soon); }
+.odo-card .km-clash { color: #f0b54a; }
+.km-clash .ic { width: 15px; height: 15px; stroke-width: 2.2; margin-top: 2px; flex: none; }
 .actions { display: flex; gap: 10px; flex-wrap: wrap; }
 .btn { border: 1px solid var(--line); background: var(--surface-2); padding: 10px 16px; border-radius: 4px; font-weight: 600; font-size: 15px; }
 .btn.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
@@ -640,28 +644,59 @@ details.more > * + * { margin-top: 10px; }
   /* ---------- Core logic ---------- */
 
   // Current km: latest dated reading (odometer entries + services), plus an estimate from recent average driving.
+  // Every dated km: odometer readings, plus service entries. A service entry on a round thousand
+  // (205,000) is usually a rough figure from memory, so it doesn't steer the driving average.
+  function kmReadings() {
+    const r = [];
+    state.odos.forEach(o => { if (o.km != null && o.date) r.push({ km: +o.km, date: parseDate(o.date), src: 'odo', id: o._id, rough: false }); });
+    state.logs.forEach(l => { if (l.km != null && l.date) r.push({ km: +l.km, date: parseDate(l.date), src: 'log', id: l._id, rough: +l.km % 1000 === 0 }); });
+    return r.sort((a, b) => a.date - b.date || a.km - b.km);
+  }
+  const ESTIMATE_MAX_DAYS = 14; // after this the estimate holds still and asks for a reading
+  const KM_TOLERANCE = 2;       // whole-km rounding between the dash and the scanner
+
+  // Current km: the newest reading by date, plus an estimate from recent average driving.
+  // The newest reading wins even if an older one is higher, so one bad entry can't pin the odometer.
   function currentKm() {
-    const readings = [];
-    state.odos.forEach(o => { if (o.km != null && o.date) readings.push({ km: +o.km, date: parseDate(o.date) }); });
-    state.logs.forEach(l => { if (l.km != null && l.date) readings.push({ km: +l.km, date: parseDate(l.date) }); });
-    const maxKmAny = Math.max(0, ...state.logs.map(l => +l.km || 0), ...state.odos.map(o => +o.km || 0));
-    if (!readings.length) return maxKmAny ? { km: maxKmAny, base: { km: maxKmAny, date: null }, rate: null, estimated: false } : null;
-    readings.sort((a, b) => a.date - b.date || a.km - b.km);
+    const readings = kmReadings();
+    if (!readings.length) {
+      const maxKmAny = Math.max(0, ...state.logs.map(l => +l.km || 0), ...state.odos.map(o => +o.km || 0));
+      return maxKmAny ? { km: maxKmAny, base: { km: maxKmAny, date: null }, rate: null, estimated: false } : null;
+    }
     const last = readings[readings.length - 1];
-    const windowStart = new Date(last.date.getTime() - 365 * DAY);
-    const recent = readings.filter(r => r.date >= windowStart);
+    // Driving average over the last year, from exact readings only.
+    const exact = readings.filter(r => !r.rough);
     let rate = null;
-    if (recent.length >= 2) {
-      const first = recent[0]; const span = daysBetween(first.date, last.date);
-      if (span >= 14 && last.km > first.km) rate = (last.km - first.km) / span;
+    if (exact.length >= 2) {
+      const end = exact[exact.length - 1];
+      const recent = exact.filter(r => r.date >= new Date(end.date.getTime() - 365 * DAY));
+      const first = recent[0], span = daysBetween(first.date, end.date);
+      if (span >= 14 && end.km > first.km) rate = (end.km - first.km) / span;
     }
     const since = Math.max(0, daysBetween(last.date, startOfToday()));
-    let km = Math.max(last.km, maxKmAny);
+    let km = last.km;
     let estimated = false;
-    // A reading a day or two old is still shown as it is; from 3 days, estimate from the driving rate.
-    if (rate && since >= 3) { km = Math.round((last.km + rate * since) / 10) * 10; km = Math.max(km, maxKmAny); estimated = true; }
-    return { km, base: last, rate, since, estimated };
+    // A reading a day or two old is shown as it is. From 3 days, add the usual driving, but only for
+    // up to 14 days: past that the car may well have been parked, so the estimate holds still.
+    if (rate && since >= 3) { km = Math.round((last.km + rate * Math.min(since, ESTIMATE_MAX_DAYS)) / 10) * 10; estimated = true; }
+    return { km, base: last, rate, since, estimated, stale: since > ESTIMATE_MAX_DAYS };
   }
+
+  // Readings that disagree: an older one higher than a newer one. Usually one of them is a typo or a bad sync.
+  function kmConflicts() {
+    const rs = kmReadings(), out = [];
+    for (let i = 0; i < rs.length; i++) for (let j = i + 1; j < rs.length; j++) {
+      if (rs[j].date > rs[i].date && rs[i].km - rs[j].km > KM_TOLERANCE) out.push({ high: rs[i], low: rs[j] });
+    }
+    return out;
+  }
+  // The first saved reading a new one at (km, date) would disagree with, ignoring the one being edited.
+  function kmConflictFor(km, date, ignoreId) {
+    const d = parseDate(date);
+    return kmReadings().find(r => r.id !== ignoreId && ((r.date < d && r.km - km > KM_TOLERANCE) || (r.date > d && km - r.km > KM_TOLERANCE))) || null;
+  }
+  const readingLabel = (r) => `${fmtKm(r.km)} km on ${fmtDate(r.date)}${r.src === 'log' ? ' (service entry)' : ''}`;
+  const readingBtn = (r) => `<button type="button" class="link-btn" data-act="${r.src === 'odo' ? 'edit-odo' : 'edit-log'}" data-id="${esc(r.id)}">${readingLabel(r)}</button>`;
 
   function lastDone(itemId) {
     const hits = state.logs.filter(l => Array.isArray(l.itemIds) && l.itemIds.includes(itemId));
@@ -745,8 +780,11 @@ details.more > * + * { margin-top: 10px; }
     if (!allLoaded()) { meta.textContent = 'Loading…'; return; }
     if (!cur) { meta.innerHTML = '<strong>No reading yet.</strong><span>Tap “Update km” to add one.</span>'; return; }
     const lines = [];
-    if (cur.estimated) lines.push(`<strong>Estimated today</strong>`);
+    if (cur.stale) lines.push(`<strong>No reading for ${cur.since} days</strong><span>The estimate stops after ${ESTIMATE_MAX_DAYS} days. Sync from car or update km.</span>`);
+    else if (cur.estimated) lines.push(`<strong>Estimated today</strong>`);
     lines.push(`<span>Last reading ${fmtKm(cur.base.km)} km${cur.base.date ? ' · ' + fmtDate(cur.base.date) : ''}</span>`);
+    const clash = kmConflicts()[0];
+    if (clash) lines.push(`<span class="km-clash">${icon('alert')}<span>Check these readings: ${readingBtn(clash.high)} is higher than the later ${readingBtn(clash.low)}. Tap one to fix or delete it.</span></span>`);
     if (cur.rate) lines.push(`<span>Averaging ${fmtKm(cur.rate * 7)} km a week</span>`);
     else lines.push(`<span>Add readings over a few weeks to estimate your weekly km</span>`);
     meta.innerHTML = lines.join('');
@@ -2362,7 +2400,7 @@ Dates on Australian documents are day/month/year.`;
     const lastOdo = state.odos.filter(o => o.date).sort((a, b) => String(b.date).localeCompare(String(a.date)) || (+b.km || 0) - (+a.km || 0))[0];
     const carScan = !existing && !pf && lastOdo && lastOdo.scan != null && lastOdo.date === todayISO() ? +lastOdo.scan : null;
     let warn = '';
-    if (pf && pf.km && cur && cur.base) {
+    if (pf && pf.km && !pf.fromCar && cur && cur.base) { // a car sync explains itself in pf.reason
       const d = pf.km - cur.base.km;
       if (d < 0) warn = `That’s ${fmtKm(-d)} km lower than your last reading. Check the digits.`;
       else if (d > 10000) warn = `That’s ${fmtKm(d)} km more than your last reading. Check the digits.`;
@@ -2406,6 +2444,15 @@ Dates on Australian documents are day/month/year.`;
           const sc = scanVal();
           if (!km) return toast(sc ? 'Enter today’s dash odometer to link the scanner counter.' : 'Enter the odometer reading in km.');
           if (!date) return toast('Pick the date of the reading.');
+          // Disagrees with a saved reading? Say which one before saving, so a typo or a bad entry gets fixed.
+          const clash = kmConflictFor(km, date, existing && existing._id);
+          if (clash && sheet.dataset.clashOk !== `${km}|${date}`) {
+            const lower = clash.date < parseDate(date);
+            $('#confirmBox', sheet).innerHTML = `<div class="confirm"><span>${fmtKm(km)} km is ${lower ? 'lower' : 'higher'} than ${readingLabel(clash)}, which is ${lower ? 'earlier' : 'later'}. One of them is probably wrong.</span>
+              <div class="sheet-actions"><button class="btn ghost" type="button" data-act="${clash.src === 'odo' ? 'edit-odo' : 'edit-log'}" data-id="${esc(clash.id)}">Open that entry</button><button class="btn primary" type="button" id="clashOk">Save anyway</button></div></div>`;
+            $('#clashOk', sheet).onclick = () => { sheet.dataset.clashOk = `${km}|${date}`; $('#saveKm', sheet).click(); };
+            return;
+          }
           const data = { km, date, note: $('#f-note', sheet).value.trim() };
           let newAnchor = null;
           if (sc) {
@@ -2530,15 +2577,22 @@ Dates on Australian documents are day/month/year.`;
   }
 
   // Saves straight away when the result makes sense; otherwise opens Update km with the counter filled in.
+  // Saves straight away when the result is about where you'd expect; otherwise opens Update km
+  // with the counter filled in and says what looks wrong, so you can check the dash first.
   async function useCarCounter(counter) {
     const anchor = odoAnchor(), cur = currentKm();
-    const last = cur && cur.base ? +cur.base.km : null;
+    const last = cur && cur.base && cur.base.date ? cur.base : null;
     const km = odoFromCounter(anchor, counter);
     let why = null;
     if (!anchor) why = 'It isn’t linked to the odometer yet.'; // the hint under the counter field says what to do
-    else if (km == null) why = `That’s lower than when it was linked (${fmtKm(anchor.counter)} km).`;
-    else if (last != null && km < last) why = ''; // kmSheet already warns that it's lower than the last reading
-    else if (last != null && km > last + 3000) why = km - last > 10000 ? '' : `That’s ${fmtKm(km - last)} km more than your last reading, a bigger jump than usual.`;
+    else if (km == null) why = `That’s lower than when it was linked (${fmtKm(anchor.counter)} km), so the codes were probably cleared. Enter the dash reading to link it again.`;
+    else if (last) {
+      const days = Math.max(0, daysBetween(last.date, startOfToday()));
+      const perDay = (cur.rate) || 40;
+      const most = Math.round(last.km + 50 + perDay * days); // generous: being away only widens it
+      if (km < last.km - KM_TOLERANCE) why = `That’s ${fmtKm(last.km - km)} km lower than your last reading (${fmtKm(last.km)} km on ${fmtDate(last.date)}). Check the dash before saving.`;
+      else if (km > most) why = `That’s ${fmtKm(km - last.km)} km more than your last reading on ${fmtDate(last.date)}, more than you’d usually drive in ${days === 1 ? 'a day' : days + ' days'}. Check the dash before saving.`;
+    }
     if (why != null) return kmSheet(null, { km, scan: counter, fromScanner: true, fromCar: true, reason: why });
     let ref = null;
     await write(async () => { ref = await state.db.collection('odo').add({ km, date: todayISO(), scan: counter, note: `From car (counter ${fmtKm(counter)})` }); }, 'Odometer updated');
